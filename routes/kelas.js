@@ -1,0 +1,75 @@
+// Fitur ala Google Classroom: kelas, materi/tugas, pengumpulan, nilai, progres & keaktifan
+const {limiter}=require('../middleware/auth'),r=require('express').Router(),db=require('../db'),fs=require('fs'),path=require('path'),crypto=require('crypto');
+const UP=path.join(__dirname,'..','uploads');fs.mkdirSync(UP,{recursive:true});
+const err=(c,m)=>Object.assign(new Error(m),{code:c});
+const h=f=>(q,s)=>{try{f(q,s)}catch(e){if(e.code)s.status(e.code).json({error:e.message});else{console.error(e);s.status(500).json({error:'Kesalahan server'})}}};
+const guru=q=>{if(q.user.role!=='guru')throw err(403,'Khusus guru')},siswa=q=>{if(q.user.role!=='siswa')throw err(403,'Khusus siswa')};
+const kelasBoleh=(u,id)=>{const k=u.role==='guru'?db.prepare('SELECT * FROM kelas WHERE id=? AND guru_id=?').get(id,u.id):db.prepare('SELECT k.* FROM kelas k JOIN anggota a ON a.kelas_id=k.id WHERE k.id=? AND a.user_id=?').get(id,u.id);if(!k)throw err(404,'Kelas tidak ditemukan');return k};
+const postBoleh=(u,id)=>{const p=db.prepare('SELECT * FROM post WHERE id=?').get(id);if(!p)throw err(404,'Tidak ditemukan');kelasBoleh(u,p.kelas_id);return p};
+const simpan=f=>{if(!f)return{};if(!f.nama||!f.data)throw err(400,'File tidak valid');
+ if(!/\.(pdf|docx?|pptx?|xlsx?|odt|ods|odp|rtf|csv|txt|md|png|jpe?g|gif|webp|mp3|mp4|zip)$/i.test(f.nama))throw err(400,'Tipe file tidak diizinkan (pdf, doc/docx, ppt/pptx, xls/xlsx, odt/ods/odp, rtf, csv, txt, md, png, jpg, gif, webp, mp3, mp4, zip)');
+ const b=Buffer.from(String(f.data),'base64');if(!b.length||b.length>10*1024*1024)throw err(400,'Ukuran file harus 1 byte–10 MB');
+ const id=crypto.randomBytes(16).toString('hex');fs.writeFileSync(path.join(UP,id),b);return{file_nama:path.basename(String(f.nama)).slice(0,100),file_path:id}};
+const hapusFile=p=>{if(p)fs.rm(path.join(UP,p),()=>{})};
+const log=(u,t,ref)=>db.prepare('INSERT INTO aktivitas(user_id,tipe,ref) VALUES(?,?,?)').run(u,t,ref);
+// ---- kelas
+const kode6=()=>{for(let i=0;i<8;i++){const c=crypto.randomBytes(3).toString('hex').toUpperCase();if(!db.prepare('SELECT 1 FROM kelas WHERE kode=?').get(c))return c}throw err(500,'Gagal membuat kode')};
+r.get('/kelas',h((q,s)=>s.json(q.user.role==='guru'?db.prepare('SELECT k.*,(SELECT COUNT(*) FROM anggota WHERE kelas_id=k.id) siswa FROM kelas k WHERE guru_id=? ORDER BY id DESC').all(q.user.id):db.prepare('SELECT k.id,k.nama FROM kelas k JOIN anggota a ON a.kelas_id=k.id WHERE a.user_id=? ORDER BY k.id DESC').all(q.user.id))));
+r.post('/kelas',h((q,s)=>{guru(q);const n=String(q.body.nama??'').trim().slice(0,80);if(!n)throw err(400,'Nama kelas wajib diisi');
+ const kode=kode6(),id=db.prepare('INSERT INTO kelas(nama,kode,guru_id) VALUES(?,?,?)').run(n,kode,q.user.id).lastInsertRowid;s.json({id,kode})}));
+r.post('/kelas/gabung',limiter(30,600e3),h((q,s)=>{siswa(q);const k=db.prepare('SELECT id,terbuka FROM kelas WHERE kode=?').get(String(q.body.kode??'').trim().toUpperCase());
+ if(!k)throw err(404,'Kode kelas tidak ditemukan');if(k.terbuka===0)throw err(403,'Pendaftaran kelas ini sedang ditutup guru');
+ db.prepare('INSERT OR IGNORE INTO anggota(kelas_id,user_id) VALUES(?,?)').run(k.id,q.user.id);s.json({id:k.id})}));
+r.get('/kelas/:id',h((q,s)=>{const k=kelasBoleh(q.user,q.params.id),g=q.user.role==='guru';
+ const posts=db.prepare('SELECT id,tipe,judul,isi,tenggat,tautan,created_at FROM post WHERE kelas_id=? ORDER BY id DESC').all(k.id),la=db.prepare('SELECT id,nama FROM lampiran WHERE post_id=? ORDER BY id'),
+  sub=db.prepare('SELECT id,teks,file_nama,nilai,umpan,terlambat,created_at FROM pengumpulan WHERE post_id=? AND user_id=?');
+ posts.forEach(p=>{p.lampiran=la.all(p.id);if(!g)p.kumpul=p.tipe==='tugas'?sub.get(p.id,q.user.id)||null:null});
+ s.json({id:k.id,nama:k.nama,kode:g?k.kode:undefined,terbuka:g?k.terbuka!==0:undefined,posts})}));
+r.post('/kelas/:id/kode',h((q,s)=>{guru(q);const k=kelasBoleh(q.user,q.params.id),kode=kode6();db.prepare('UPDATE kelas SET kode=? WHERE id=?').run(kode,k.id);s.json({kode})}));
+r.put('/kelas/:id/terbuka',h((q,s)=>{guru(q);const k=kelasBoleh(q.user,q.params.id);db.prepare('UPDATE kelas SET terbuka=? WHERE id=?').run(q.body.terbuka?1:0,k.id);s.json({terbuka:!!q.body.terbuka})}));
+r.get('/kelas/:id/anggota',h((q,s)=>{guru(q);const k=kelasBoleh(q.user,q.params.id);s.json(db.prepare('SELECT u.id,u.nama,u.username,u.kelas FROM anggota a JOIN users u ON u.id=a.user_id WHERE a.kelas_id=? ORDER BY u.nama').all(k.id))}));
+r.delete('/kelas/:id/anggota/:uid',h((q,s)=>{guru(q);const k=kelasBoleh(q.user,q.params.id);db.prepare('DELETE FROM anggota WHERE kelas_id=? AND user_id=?').run(k.id,q.params.uid);s.json({ok:true})}));
+r.delete('/kelas/:id/keluar',h((q,s)=>{siswa(q);const k=kelasBoleh(q.user,q.params.id);db.prepare('DELETE FROM anggota WHERE kelas_id=? AND user_id=?').run(k.id,q.user.id);s.json({ok:true})}));
+// ---- materi & tugas
+r.post('/kelas/:id/post',h((q,s)=>{guru(q);const k=kelasBoleh(q.user,q.params.id),b=q.body,tipe=b.tipe==='tugas'?'tugas':'materi',judul=String(b.judul??'').trim().slice(0,150);
+ if(!judul)throw err(400,'Judul wajib diisi');const ten=/^\d{4}-\d{2}-\d{2}$/.test(b.tenggat)?b.tenggat:null,tautan=String(b.tautan??'').trim();
+ if(tautan&&!/^https:\/\/[^\s]{3,480}$/.test(tautan))throw err(400,'Tautan harus diawali https://');
+ const id=db.prepare('INSERT INTO post(kelas_id,tipe,judul,isi,tenggat,tautan) VALUES(?,?,?,?,?,?)').run(k.id,tipe,judul,String(b.isi??'').slice(0,5000),ten,tautan||null).lastInsertRowid;s.json({id})}));
+r.post('/post/:id/lampiran',h((q,s)=>{guru(q);const p=postBoleh(q.user,q.params.id);if(db.prepare('SELECT COUNT(*) n FROM lampiran WHERE post_id=?').get(p.id).n>=10)throw err(400,'Maksimal 10 lampiran per postingan');
+ const f=simpan(q.body.file);if(!f.file_path)throw err(400,'File tidak ada');s.json({id:db.prepare('INSERT INTO lampiran(post_id,nama,path) VALUES(?,?,?)').run(p.id,f.file_nama,f.file_path).lastInsertRowid})}));
+r.delete('/lampiran/:id',h((q,s)=>{guru(q);const l=db.prepare('SELECT * FROM lampiran WHERE id=?').get(q.params.id);if(!l)throw err(404,'Tidak ditemukan');postBoleh(q.user,l.post_id);db.prepare('DELETE FROM lampiran WHERE id=?').run(l.id);hapusFile(l.path);s.json({ok:true})}));
+r.delete('/post/:id',h((q,s)=>{guru(q);const p=postBoleh(q.user,q.params.id),subs=db.prepare('SELECT file_path FROM pengumpulan WHERE post_id=?').all(p.id),las=db.prepare('SELECT path FROM lampiran WHERE post_id=?').all(p.id);
+ db.prepare('DELETE FROM post WHERE id=?').run(p.id);hapusFile(p.file_path);subs.forEach(x=>hapusFile(x.file_path));las.forEach(x=>hapusFile(x.path));s.json({ok:true})}));
+r.get('/file/lampiran/:id',h((q,s)=>{const l=db.prepare('SELECT * FROM lampiran WHERE id=?').get(q.params.id);if(!l)throw err(404,'Tidak ada file');postBoleh(q.user,l.post_id);s.download(path.join(UP,l.path),l.nama)}));
+r.get('/file/post/:id',h((q,s)=>{const p=postBoleh(q.user,q.params.id);if(!p.file_path)throw err(404,'Tidak ada file');s.download(path.join(UP,p.file_path),p.file_nama)}));
+r.get('/file/kumpul/:id',h((q,s)=>{const x=db.prepare('SELECT * FROM pengumpulan WHERE id=?').get(q.params.id);if(!x||!x.file_path)throw err(404,'Tidak ada file');
+ if(q.user.role==='siswa'){if(x.user_id!==q.user.id)throw err(403,'Akses ditolak')}else postBoleh(q.user,x.post_id);s.download(path.join(UP,x.file_path),x.file_nama)}));
+r.post('/post/:id/buka',h((q,s)=>{siswa(q);const p=postBoleh(q.user,q.params.id);
+ if(!db.prepare("SELECT 1 FROM aktivitas WHERE user_id=? AND tipe='baca' AND ref=? AND date(created_at)=date('now')").get(q.user.id,p.id))log(q.user.id,'baca',p.id);s.json({ok:true})}));
+r.post('/post/:id/kumpul',h((q,s)=>{siswa(q);const p=postBoleh(q.user,q.params.id);if(p.tipe!=='tugas')throw err(400,'Bukan tugas');
+ const o=db.prepare('SELECT * FROM pengumpulan WHERE post_id=? AND user_id=?').get(p.id,q.user.id);if(o&&o.nilai!=null)throw err(400,'Tugas sudah dinilai, tidak bisa diubah');
+ const teks=String(q.body.teks??'').slice(0,5000),f=simpan(q.body.file);if(!teks.trim()&&!f.file_path&&!(o&&o.file_path))throw err(400,'Isi jawaban atau lampirkan file');
+ const late=p.tenggat&&new Date().toISOString().slice(0,10)>p.tenggat?1:0;if(f.file_path&&o)hapusFile(o.file_path);
+ db.prepare(`INSERT INTO pengumpulan(post_id,user_id,teks,file_nama,file_path,terlambat) VALUES(?,?,?,?,?,?) ON CONFLICT(post_id,user_id) DO UPDATE SET teks=excluded.teks,file_nama=COALESCE(excluded.file_nama,file_nama),file_path=COALESCE(excluded.file_path,file_path),terlambat=excluded.terlambat,created_at=CURRENT_TIMESTAMP`).run(p.id,q.user.id,teks,f.file_nama??null,f.file_path??null,late);
+ log(q.user.id,'kumpul',p.id);s.json({ok:true,terlambat:!!late})}));
+r.get('/post/:id/kumpul',h((q,s)=>{guru(q);const p=postBoleh(q.user,q.params.id);
+ s.json(db.prepare('SELECT u.id uid,u.nama,x.id,x.teks,x.file_nama,x.nilai,x.umpan,x.terlambat,x.created_at FROM anggota a JOIN users u ON u.id=a.user_id LEFT JOIN pengumpulan x ON x.user_id=u.id AND x.post_id=? WHERE a.kelas_id=? ORDER BY u.nama').all(p.id,p.kelas_id))}));
+r.put('/kumpul/:id/nilai',h((q,s)=>{guru(q);const x=db.prepare('SELECT * FROM pengumpulan WHERE id=?').get(q.params.id);if(!x)throw err(404,'Tidak ditemukan');postBoleh(q.user,x.post_id);
+ const n=Number(q.body.nilai);if(q.body.nilai===''||!Number.isFinite(n)||n<0||n>100)throw err(400,'Nilai harus 0–100');
+ db.prepare('UPDATE pengumpulan SET nilai=?,umpan=? WHERE id=?').run(Math.round(n),String(q.body.umpan??'').slice(0,1000),x.id);s.json({ok:true})}));
+// ---- progres & keaktifan
+const hari14=()=>Array.from({length:14},(_,i)=>new Date(Date.now()-(13-i)*864e5).toISOString().slice(0,10));
+const aktif=ids=>{const m=Object.fromEntries((ids.length?db.prepare(`SELECT date(created_at) d,COUNT(*) n FROM aktivitas WHERE user_id IN (${ids.map(()=>'?')}) AND created_at>=date('now','-13 days') GROUP BY d`).all(...ids):[]).map(x=>[x.d,x.n]));
+ return hari14().map(d=>({k:d.slice(8)+'/'+d.slice(5,7),v:m[d]||0}))};
+const stat=(uid,kid)=>{const w=kid?'AND p.kelas_id=?':'AND p.kelas_id IN (SELECT kelas_id FROM anggota WHERE user_id=?)',a=kid||uid;
+ const total=db.prepare(`SELECT COUNT(*) n FROM post p WHERE p.tipe='tugas' ${w}`).get(a).n;
+ const x=db.prepare(`SELECT COUNT(*) selesai,COALESCE(SUM(1-k.terlambat),0) tepat,ROUND(AVG(k.nilai)) rata FROM pengumpulan k JOIN post p ON p.id=k.post_id WHERE k.user_id=? ${w}`).get(uid,a);
+ return{total,selesai:x.selesai,tepat:x.tepat,rata:x.rata??0}};
+r.get('/kelas/:id/progres',h((q,s)=>{guru(q);const k=kelasBoleh(q.user,q.params.id),t=db.prepare('SELECT MAX(created_at) t FROM aktivitas WHERE user_id=?');
+ const m=db.prepare('SELECT u.id,u.nama,u.username FROM anggota a JOIN users u ON u.id=a.user_id WHERE a.kelas_id=? ORDER BY u.nama').all(k.id);
+ s.json({kelas:aktif(m.map(x=>x.id)),siswa:m.map(x=>({...x,...stat(x.id,k.id),aktif:aktif([x.id]),terakhir:t.get(x.id).t}))})}));
+r.get('/saya/aktivitas',h((q,s)=>{siswa(q);const u=q.user.id,harian=aktif([u]);let i=harian[13].v?13:12,streak=0;while(i>=0&&harian[i].v>0){streak++;i--}
+ const nilai=db.prepare('SELECT p.judul,k.nilai FROM pengumpulan k JOIN post p ON p.id=k.post_id WHERE k.user_id=? AND k.nilai IS NOT NULL ORDER BY k.id DESC LIMIT 10').all(u).reverse();
+ s.json({harian,hariAktif:harian.filter(x=>x.v>0).length,streak,...stat(u,null),nilai})}));
+r.simpan=simpan;r.hapusFile=hapusFile;r.UP=UP;
+module.exports=r;

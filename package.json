@@ -1,0 +1,19 @@
+{
+ "name": "datalab",
+ "version": "1.0.0",
+ "description": "E-modul Pengolahan dan Pemrosesan Data (Informatika Fase E) dengan login guru/siswa",
+ "main": "server.js",
+ "scripts": {
+  "start": "node server.js",
+  "test": "node test.js"
+ },
+ "engines": {
+  "node": ">=22.13"
+ },
+ "dependencies": {
+  "bcryptjs": "^2.4.3",
+  "cookie-parser": "^1.4.6",
+  "express": "^4.19.2",
+  "jsonwebtoken": "^9.0.2"
+ }
+}
